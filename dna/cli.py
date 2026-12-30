@@ -6,6 +6,7 @@ Subcommands:
   dna download  Download HGDP reference panel
   dna run       Full analysis pipeline
   dna plot      Re-plot from existing results
+  dna sensitivity  Check PCA stability
 """
 
 import os
@@ -244,6 +245,40 @@ def plot(results_dir: str, ref_dir: str, with_admixture: bool, regional_scores: 
     )
     console.print(f"[green]Plots saved to: {os.path.abspath(results_dir)}[/green]")
 
+
+@main.command()
+@click.option(
+    "--results",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    default="results",
+    show_default=True,
+    help="Output directory from dna run.",
+)
+@click.option(
+    "--labels",
+    type=click.Path(exists=True, dir_okay=False, path_type=Path),
+    default="data/hgdp/hgdp_pop_labels.tsv",
+    show_default=True,
+)
+@click.option("--sizes", help="Comma-separated SNP subset sizes, e.g. 2000,5000,8000.")
+@click.option("--repeats", default=50, show_default=True, type=click.IntRange(min=1))
+@click.option("--seed", default=20261231, show_default=True, type=click.IntRange(min=0))
+def sensitivity(results, labels, sizes, repeats, seed):
+    """Compare regional PCA, PC counts, SNP subsets and balanced references offline."""
+    from dna.sensitivity import run as analyze
+
+    if sizes is not None:
+        try:
+            sizes = sorted({int(s) for s in sizes.split(",")})
+        except ValueError:
+            raise click.BadParameter(
+                "Use comma-separated integers.", param_hint="--sizes"
+            )
+    try:
+        report = analyze(results, labels, sizes, repeats, seed, progress=click.echo)
+    except (ValueError, OSError) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Report: {report}")
 
 
 if __name__ == "__main__":
