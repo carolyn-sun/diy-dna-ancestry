@@ -116,9 +116,22 @@ def run(vcf: str, k_values: str, threads: int, out_dir: str, ref_dir: str,
     import os
 
     try:
-        ks = [int(k.strip()) for k in k_values.split(",")]
+        ks = [int(k.strip()) for k in k_values.split(",") if k.strip()]
     except ValueError:
-        console.print("[red]--k must be comma-separated integers, e.g. 3,5[/red]")
+        console.print("[red]--k must be comma-separated integers, e.g. 5,7,9[/red]")
+        sys.exit(1)
+
+    if not ks or any(k < 2 for k in ks):
+        console.print("[red]--k values must be integers >= 2, e.g. 5,7,9[/red]")
+        sys.exit(1)
+    if threads < 1:
+        console.print("[red]--threads must be >= 1[/red]")
+        sys.exit(1)
+    if not (0.0 <= geno <= 1.0):
+        console.print("[red]--geno must be between 0 and 1[/red]")
+        sys.exit(1)
+    if not (0.0 <= maf < 0.5):
+        console.print("[red]--maf must be in [0, 0.5)[/red]")
         sys.exit(1)
 
     os.makedirs(out_dir, exist_ok=True)
@@ -128,7 +141,7 @@ def run(vcf: str, k_values: str, threads: int, out_dir: str, ref_dir: str,
     console.rule("[bold cyan]diy-dna-ancestry pipeline[/bold cyan]")
 
     console.print("\n[bold]0 / 5  Environment check[/bold]")
-    if not run_check(verbose=False):
+    if not run_check(verbose=False, admixture_bin=admixture_bin):
         console.print("[red]Environment check failed — run 'dna init' to diagnose[/red]")
         sys.exit(1)
 
@@ -139,7 +152,10 @@ def run(vcf: str, k_values: str, threads: int, out_dir: str, ref_dir: str,
     )
 
     console.print("\n[bold]2 / 5  Merge with HGDP reference panel[/bold]")
-    merged_bed = merge_with_hgdp(user_bed=user_bed, ref_dir=ref_dir, out_dir=work_dir)
+    merged_bed = merge_with_hgdp(
+        user_bed=user_bed, ref_dir=ref_dir, out_dir=work_dir,
+        maf=maf, geno=geno, threads=threads,
+    )
 
     console.print(f"\n[bold]3 / 5  ADMIXTURE (K = {ks})[/bold]")
     if nmf_fallback:
@@ -158,6 +174,7 @@ def run(vcf: str, k_values: str, threads: int, out_dir: str, ref_dir: str,
         threads=threads,
         allow_nmf_fallback=nmf_fallback,
         admixture_bin=admixture_bin,
+        ref_dir=ref_dir,
     )
 
     console.print("\n[bold]4 / 5  PCA[/bold]")
@@ -199,28 +216,48 @@ def plot(results_dir: str, ref_dir: str):
     admix_dir = os.path.join(results_dir, "admixture")
 
     # ── Locate Q files ────────────────────────────────────────────────────────
-    q_files = glob.glob(os.path.join(admix_dir, "*.Q"))
+    q_files = sorted(glob.glob(os.path.join(admix_dir, "*.Q")))
     if not q_files:
         console.print(f"[red]No .Q files found in {admix_dir}[/red]")
         sys.exit(1)
 
-    # ── Locate FAM file (try several common locations) ────────────────────────
-    fam_candidates = (
-        glob.glob(os.path.join(admix_dir, "*.fam"))
-        + glob.glob(os.path.join(results_dir, "work", "*.fam"))
-    )
-    merged_fam = fam_candidates[0] if fam_candidates else None
+    # Count rows in the first .Q file so we pick the exact matching .fam
+    with open(q_files[0]) as qfh:
+        expected_rows = sum(1 for line in qfh if line.strip())
+
+    # ── Locate matching FAM file in deterministic priority order ──────────────
+    fam_candidates = [
+        os.path.join(admix_dir, "merged.fam"),
+        os.path.join(results_dir, "work", "admix_sub.fam"),
+        os.path.join(results_dir, "work", "admix_input.fam"),
+        os.path.join(results_dir, "work", "merged.fam"),
+    ]
+    merged_fam = None
+    for cand in fam_candidates:
+        if os.path.exists(cand):
+            with open(cand) as ffh:
+                n_rows = sum(1 for line in ffh if line.strip())
+            if n_rows == expected_rows:
+                merged_fam = cand
+                break
+
     if merged_fam is None:
         console.print(
-            "[yellow]Warning: no .fam file found — bar charts and pie chart will be skipped[/yellow]"
+            "[yellow]Warning: no .fam file matching .Q row count "
+            f"({expected_rows}) found — bar charts and pie chart will be skipped[/yellow]"
         )
 
-    # ── Parse CV errors from log files ────────────────────────────────────────
+    # ── Parse CV errors from exact K log files ────────────────────────────────
     def _parse_cv(k: int) -> float | None:
-        for log in glob.glob(os.path.join(admix_dir, f"*{k}*.log")):
+        exact_log = os.path.join(admix_dir, f"admixture_K{k}.log")
+        logs = [exact_log] if os.path.exists(exact_log) else sorted(
+            glob.glob(os.path.join(admix_dir, "*.log"))
+        )
+        pattern = re.compile(rf"CV error \(K={k}\):\s*([0-9.]+)")
+        for log in logs:
             try:
                 text = open(log).read()
-                m = re.search(r"CV error.*?:\s*([0-9.]+)", text)
+                m = pattern.search(text)
                 if m:
                     return float(m.group(1))
             except Exception:

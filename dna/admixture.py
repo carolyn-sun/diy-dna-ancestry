@@ -29,13 +29,13 @@ console = Console()
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _run_nmf_fallback(
-    stem: str, k: int, bed_dir: Path, out_path: Path, log_path: Path
+    stem: str, k: int, bed_dir: Path, out_path: Path, log_path: Path, fam_file: Path
 ) -> dict:
     """
     Ancestry estimation via Non-negative Matrix Factorisation (numpy only).
 
     Activated when the ADMIXTURE binary crashes (e.g. AVX2/BLAS incompatibility
-    on this Linux host).  Results closely approximate ADMIXTURE output.
+    on this Linux host).  This is only a rough mathematical approximation.
     """
     console.print(
         f"  [bold red]⚠ ADMIXTURE binary crashed (SIGSEGV) — falling back to NMF (K={k}).[/bold red]\n"
@@ -64,8 +64,9 @@ def _run_nmf_fallback(
     meta = ["FID", "IID", "PAT", "MAT", "SEX", "PHENOTYPE"]
     X = df.drop(columns=[c for c in meta if c in df.columns]).values.astype(float)
 
-    # Fill missing values with per-SNP mean (NMF requires no NaN)
+    # Fill missing values with per-SNP mean (fall back to 0.0 for all-NaN columns)
     col_means = np.nanmean(X, axis=0)
+    col_means = np.where(np.isnan(col_means), 0.0, col_means)
     nan_rows, nan_cols = np.where(np.isnan(X))
     X[nan_rows, nan_cols] = col_means[nan_cols]
 
@@ -75,7 +76,7 @@ def _run_nmf_fallback(
     console.print(f"  [dim]NMF K={k} on {n}×{p} matrix...[/dim]")
     rng = np.random.default_rng(42)
     # Initialise with NNDSVD-like scaling
-    scale = np.sqrt(X.mean() / k)
+    scale = np.sqrt(max(X.mean(), 1e-6) / k)
     W = rng.uniform(0, scale * 2, size=(n, k))
     H = rng.uniform(0, scale * 2, size=(k, p))
 
@@ -120,31 +121,87 @@ def _run_nmf_fallback(
         "p_file": None,
         "cv_error": None,
         "log_file": str(log_path),
-        "fam_file": str(bed_dir / f"{stem}.fam"),
+        "fam_file": str(fam_file),
     }
+
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Stratified reference subsampling
+# ──────────────────────────────────────────────────────────────────────────────
+
+def _stratified_subsample(
+    ref_rows: pd.DataFrame,
+    max_samples: int,
+    ref_dir: str | None = None,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Subsample reference rows while preserving small geographic regions.
+
+    When population labels are available, allocates an equal target quota per
+    region so small populations (e.g. Oceania, Middle East) are retained in
+    full, and redistributes remaining quota proportionally across larger groups.
+    Falls back to uniform random sampling if labels are unavailable.
+    """
+    if len(ref_rows) <= max_samples:
+        return ref_rows
+
+    if ref_dir:
+        from dna.plot import _load_labels
+        labels_df = _load_labels(ref_dir)
+        if (
+            labels_df is not None
+            and "sample_id" in labels_df.columns
+            and "region" in labels_df.columns
+        ):
+            iid_to_region = dict(zip(labels_df["sample_id"], labels_df["region"]))
+            work = ref_rows.copy()
+            work["_region"] = work["iid"].map(iid_to_region).fillna("Unknown")
+
+            groups = {r: g for r, g in work.groupby("_region", sort=True)}
+            remaining = max_samples
+            selected_parts: list[pd.DataFrame] = []
+            open_regions = list(groups.keys())
+
+            # Iteratively satisfy small groups in full, then distribute evenly
+            while open_regions and remaining > 0:
+                quota = max(1, remaining // len(open_regions))
+                small = [r for r in open_regions if len(groups[r]) <= quota]
+                if not small:
+                    break
+                for r in small:
+                    selected_parts.append(groups[r])
+                    remaining -= len(groups[r])
+                    open_regions.remove(r)
+
+            if open_regions and remaining > 0:
+                base_q, extra = divmod(remaining, len(open_regions))
+                for idx, r in enumerate(open_regions):
+                    take = min(len(groups[r]), base_q + (1 if idx < extra else 0))
+                    if take > 0:
+                        selected_parts.append(
+                            groups[r].sample(n=take, random_state=seed + idx)
+                        )
+
+            if selected_parts:
+                result = pd.concat(selected_parts).drop(columns=["_region"])
+                return result.loc[ref_rows.index.intersection(result.index)]
+
+    return ref_rows.sample(n=max_samples, random_state=seed)
 
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Core functions
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
-                     allow_nmf_fallback: bool = False,
-                     admixture_bin: str = "admixture") -> dict:
-    """
-    Run ADMIXTURE for a single K value.
+def _prepare_admixture_input(
+    bed: str,
+    out_dir: str,
+    ref_dir: str | None = None,
+    max_ref_samples: int = 500,
+) -> tuple[str, Path, Path]:
+    """Prepare an ADMIXTURE-compatible PLINK 1.9 BED once for all K runs.
 
-    ADMIXTURE 1.3.0 requires:
-      - Chromosomes in .bim must be plain integers 1-22 (no 'chr' prefix, no 0)
-      - .bim/.fam must be in the same directory as .bed
-      - .Q/.P are written to the working directory
-
-    We therefore:
-      1. Re-export the BED through PLINK (--chr 1-22) to guarantee numeric chrs
-      2. Run ADMIXTURE from that directory using the filename only
-      3. Move outputs to out_dir
-
-    Returns a dict with keys: k, q_file, cv_error, log_file
+    Returns (stem, admix_bed_path, out_fam_path).
     """
     import shutil
 
@@ -153,26 +210,21 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
     bed_path = Path(bed + ".bed").resolve()
     bed_dir  = bed_path.parent
     out_path = Path(out_dir).resolve()
-    log_path = out_path / f"admixture_K{k}.log"
-
-    # ── Step: re-export through PLINK to guarantee ADMIXTURE-compatible format ──
-    # ADMIXTURE 1.3.0 silently rejects BED files whose .bim has non-numeric
-    # chromosome codes (chr1, 0, MT, …) and exits 255 with "Usage".
-    clean_prefix = str(bed_dir / "admix_input")
 
     # Print plink version for diagnostics
     plink_ver = subprocess.run(["plink", "--version"], capture_output=True, text=True)
     console.print(f"  [dim]plink version: {plink_ver.stdout.strip() or plink_ver.stderr.strip()}[/dim]")
 
+    # Re-export through PLINK to guarantee numeric autosomes (1-22)
     plink_reexport = [
         "plink",
         "--bfile", bed_path.stem,
-        "--chr", "1-22",          # keep only autosomes with numeric codes
+        "--chr", "1-22",
         "--make-bed",
         "--out", "admix_input",
         "--allow-no-sex",
     ]
-    console.print(f"  [dim]Preparing ADMIXTURE input (PLINK re-export)...[/dim]")
+    console.print("  [dim]Preparing ADMIXTURE input (PLINK re-export)...[/dim]")
     prep = subprocess.run(
         plink_reexport,
         capture_output=True,
@@ -185,7 +237,6 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
             + (prep.stderr or prep.stdout)
         )
 
-    # Verify admix_input.bed exists and has correct PLINK 1.9 magic bytes (6c1b01)
     admix_bed = bed_dir / "admix_input.bed"
     admix_bim = bed_dir / "admix_input.bim"
     admix_fam = bed_dir / "admix_input.fam"
@@ -205,23 +256,11 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
             "This may mean a PLINK 2 BED was produced. Check your plink version."
         )
 
-    # Print first 3 lines of .bim for diagnosis
-    if admix_bim.exists():
-        with open(admix_bim) as bf:
-            preview_lines = [bf.readline().rstrip() for _ in range(3)]
-        console.print(
-            f"  [dim].bim preview: " + " | ".join(preview_lines) + "[/dim]"
-        )
     n_snp = sum(1 for _ in open(admix_bim))
     n_sam = sum(1 for _ in open(admix_fam))
     console.print(f"  [dim]admix_input: {n_sam} samples, {n_snp:,} SNPs[/dim]")
 
-    # ── Subsample reference samples if dataset is too large for ADMIXTURE ────
-    # ADMIXTURE 1.3.0 (bioconda) can segfault on large matrices (~3000+ samples)
-    # due to binary/BLAS compatibility issues on some Linux environments.
-    # We cap reference samples at MAX_REF_SAMPLES; the user sample is always kept.
-    MAX_REF_SAMPLES = 500
-
+    # Subsample reference samples if dataset exceeds stability limit
     fam_df = pd.read_csv(
         admix_fam, sep=r"\s+", header=None,
         names=["fid", "iid", "pat", "mat", "sex", "phen"],
@@ -229,14 +268,15 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
     user_rows = fam_df[fam_df["fid"] == "USER"]
     ref_rows  = fam_df[fam_df["fid"] != "USER"]
 
-    if len(ref_rows) > MAX_REF_SAMPLES:
+    if len(ref_rows) > max_ref_samples:
         console.print(
-            f"  [yellow]Subsampling reference panel: "
-            f"{len(ref_rows):,} → {MAX_REF_SAMPLES} samples "
+            f"  [yellow]Stratified subsampling of reference panel: "
+            f"{len(ref_rows):,} → {max_ref_samples} samples "
             f"(ADMIXTURE stability limit)[/yellow]"
         )
-        random.seed(42)
-        sampled_ref = ref_rows.sample(n=MAX_REF_SAMPLES, random_state=42)
+        sampled_ref = _stratified_subsample(
+            ref_rows, max_samples=max_ref_samples, ref_dir=ref_dir, seed=42
+        )
         keep_df = pd.concat([user_rows, sampled_ref])
         keep_path = bed_dir / "admix_keep.txt"
         keep_df[["fid", "iid"]].to_csv(keep_path, sep="\t", header=False, index=False)
@@ -254,14 +294,41 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
         stem = "admix_sub"
         admix_bed = bed_dir / "admix_sub.bed"
         n_sam = len(keep_df)
-        console.print(f"  [dim]Subsampled: {n_sam} samples ({MAX_REF_SAMPLES} ref + 1 user)[/dim]")
+        console.print(
+            f"  [dim]Subsampled: {n_sam} samples "
+            f"({len(sampled_ref)} ref + {len(user_rows)} user)[/dim]"
+        )
     else:
         stem = "admix_input"
 
-    # ── Run ADMIXTURE ────────────────────────────────────────────────────────
+    # Copy the exact matching .fam next to .Q outputs so `dna plot` always finds it
+    src_fam = bed_dir / f"{stem}.fam"
+    out_fam = out_path / "merged.fam"
+    shutil.copyfile(src_fam, out_fam)
+
+    return stem, admix_bed, out_fam
+
+
+def _run_admixture_k(
+    stem: str,
+    admix_bed: Path,
+    fam_file: Path,
+    k: int,
+    out_dir: str,
+    threads: int,
+    allow_nmf_fallback: bool = False,
+    admixture_bin: str = "admixture",
+) -> dict:
+    """Run ADMIXTURE for a single K value on a prepared BED file."""
+    import shutil
+
+    bed_dir  = admix_bed.parent
+    out_path = Path(out_dir).resolve()
+    log_path = out_path / f"admixture_K{k}.log"
+
     # ── Prepare crash mitigations ────────────────────────────────────────────
-    # (1) Remove stack size limit: ADMIXTURE 1.3 can overflow the default 8 MB
-    #     stack when processing large reference panels on some Linux kernels.
+    # (1) Raise stack size limit: ADMIXTURE 1.3 can overflow the default 8 MB
+    #     stack on large panels. Try unlimited first, then fall back to hard limit.
     _preexec_fn = None
     if os.name != "nt":
         try:
@@ -273,15 +340,16 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
                         (_res.RLIM_INFINITY, _res.RLIM_INFINITY),
                     )
                 except Exception:
-                    pass
+                    try:
+                        _, hard = _res.getrlimit(_res.RLIMIT_STACK)
+                        _res.setrlimit(_res.RLIMIT_STACK, (hard, hard))
+                    except Exception:
+                        pass
             _preexec_fn = _unlock_stack
         except ImportError:
             pass
 
     # (2) Candidate invocations — tried in order until one succeeds.
-    #     Each entry is (cmd_list, extra_env).
-    #     The final two entries force OMP_NUM_THREADS=1 to eliminate OpenMP
-    #     thread-pool crashes, which are the second most common SIGSEGV cause.
     _base_env  = None                         # inherit parent env
     _omp1_env  = {**os.environ, "OMP_NUM_THREADS": "1"}
 
@@ -298,7 +366,6 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
     ]
 
     proc = None
-    cmd  = None
     for attempt_cmd, attempt_env in candidate_cmds:
         console.print(f"  [dim]$ {' '.join(attempt_cmd)}[/dim]")
         console.print(f"  [bold]Running K={k}[/bold]  (log: {log_path.name})")
@@ -312,7 +379,6 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
                 preexec_fn=_preexec_fn,
             )
         if proc.returncode == 0:
-            cmd = attempt_cmd
             break
         try:
             with open(log_path) as lf:
@@ -322,7 +388,6 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
         # Retry on: arg/file parse failure ("Usage:") OR segfault (negative exit code)
         is_retryable = ("Usage:" in log_txt) or (proc.returncode < 0)
         if not is_retryable:
-            cmd = attempt_cmd
             break
         reason = "segfault" if proc.returncode < 0 else "argument parse error"
         console.print(
@@ -340,7 +405,7 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
             )
             return _run_nmf_fallback(
                 stem=stem, k=k, bed_dir=bed_dir,
-                out_path=out_path, log_path=log_path,
+                out_path=out_path, log_path=log_path, fam_file=fam_file,
             )
         else:
             raise RuntimeError(
@@ -348,7 +413,7 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
                 "This is usually caused by the default stack size limit being too small.\n"
                 "Try running with an unlimited stack before launching the pipeline:\n"
                 "  ulimit -s unlimited\n"
-                "  dna run --vcf your.vcf --k 3,5\n"
+                "  dna run --vcf your.vcf --k 5,7,9\n"
                 "Or use --nmf-fallback for an approximate result without ADMIXTURE.\n"
                 f"Log: {log_path}"
             )
@@ -394,7 +459,7 @@ def _run_admixture_k(bed: str, k: int, out_dir: str, threads: int,
         "p_file": str(raw_p) if raw_p.exists() else None,
         "cv_error": cv_error,
         "log_file": str(log_path),
-        "fam_file": str(bed_dir / f"{stem}.fam"),
+        "fam_file": str(fam_file),
     }
 
 
@@ -450,13 +515,14 @@ def run_admixture(
     threads: int = 4,
     allow_nmf_fallback: bool = False,
     admixture_bin: str = "admixture",
+    ref_dir: str | None = None,
 ) -> dict[int, dict]:
     """
     Run ADMIXTURE for multiple K values.
 
     Args:
         bed:               Merged BED prefix (without .bed extension)
-        ks:                List of K values, e.g. [3, 5]
+        ks:                List of K values, e.g. [5, 7, 9]
         out_dir:           Output directory
         threads:           Number of threads
         allow_nmf_fallback: If True, fall back to a Python NMF approximation
@@ -464,20 +530,25 @@ def run_admixture(
                            incompatible hardware).  Disabled by default because
                            NMF results are less accurate than true ADMIXTURE.
         admixture_bin:     Path to the ADMIXTURE executable.  Defaults to
-                           'admixture' (resolved via PATH).  Override to use a
-                           32-bit build on WSL or a custom installation path,
-                           e.g. '/usr/local/bin/admixture32'.
+                           'admixture' (resolved via PATH).
+        ref_dir:           Optional HGDP reference directory for stratified
+                           subsampling across geographic regions.
 
     Returns:
-        Dict mapping K → result dict (q_file, cv_error, log_file, ...)
+        Dict mapping K → result dict (q_file, cv_error, log_file, fam_file, ...)
     """
     os.makedirs(out_dir, exist_ok=True)
+
+    stem, admix_bed, out_fam = _prepare_admixture_input(
+        bed=bed, out_dir=out_dir, ref_dir=ref_dir
+    )
 
     all_results: list[dict] = []
     for k in sorted(ks):
         console.print(f"\n  [cyan]── ADMIXTURE K={k} ──────────────────────────────[/cyan]")
         result = _run_admixture_k(
-            bed=bed, k=k, out_dir=out_dir,
+            stem=stem, admix_bed=admix_bed, fam_file=out_fam,
+            k=k, out_dir=out_dir,
             threads=threads,
             allow_nmf_fallback=allow_nmf_fallback,
             admixture_bin=admixture_bin,

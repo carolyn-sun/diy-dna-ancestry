@@ -82,8 +82,8 @@ else
     success "conda environment '${ENV_NAME}' created"
     # Pin the subdir inside the env so subsequent 'conda install' calls stay on osx-64
     if [ -n "${CONDA_SUBDIR:-}" ]; then
-        conda config --env --set subdir osx-64
-        info "Pinned subdir=osx-64 inside the environment."
+        conda run -n "$ENV_NAME" conda config --env --set subdir osx-64
+        info "Pinned subdir=osx-64 inside '${ENV_NAME}'."
     fi
 fi
 

@@ -120,18 +120,20 @@ def _load_labels(ref_dir: str) -> pd.DataFrame | None:
 def _assign_colors(fid_series: pd.Series, iid_series: pd.Series,
                    labels_df: Optional[pd.DataFrame]) -> list[str]:
     """Assign a hex colour to each sample."""
+    iid_to_region: dict[str, str] = {}
+    if labels_df is not None and "sample_id" in labels_df.columns and "region" in labels_df.columns:
+        iid_to_region = dict(zip(labels_df["sample_id"], labels_df["region"]))
+
     colors = []
     for fid, iid in zip(fid_series, iid_series):
         if str(fid) == "USER":
             colors.append(REGION_PALETTE["USER"])
             continue
-        if labels_df is not None and "sample_id" in labels_df.columns and "region" in labels_df.columns:
-            row = labels_df[labels_df["sample_id"] == iid]
-            if not row.empty:
-                region = row.iloc[0]["region"]
-                colors.append(REGION_PALETTE.get(str(region), REGION_PALETTE["Unknown"]))
-                continue
-        colors.append(REGION_PALETTE["Unknown"])
+        region = iid_to_region.get(iid)
+        if region is not None:
+            colors.append(REGION_PALETTE.get(str(region), REGION_PALETTE["Unknown"]))
+        else:
+            colors.append(REGION_PALETTE["Unknown"])
     return colors
 
 
@@ -142,24 +144,21 @@ def _save(fig: plt.Figure, path: str) -> None:
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# PCA proximity ancestry chart — centroid inverse-distance weighting
+# PCA proximity ancestry chart — Gaussian RBF kernel to region centroids
 # ──────────────────────────────────────────────────────────────────────────────
 
 def _plot_pca_knn_ancestry(
     pca_results: dict, ref_dir: str, out_dir: str, n_neighbors: int = 30
 ) -> None:
     """
-    Estimate ancestry from the user's position in PC space.
+    Estimate regional proximity from the user's position in PC space.
 
-    Method: inverse-distance weighting to REGION CENTROIDS (not individual
-    samples).  Each geographic region is represented by a single centroid
-    (mean PC coordinates of its reference samples).  The user's ancestry
-    estimate is the softmax of 1/distance to each centroid, weighted by the
-    variance explained by each PC.
-
-    This avoids the cluster-density bias of KNN (where regions with many
-    reference samples dominate regardless of true genetic proximity) and
-    directly reflects the user's position in the PCA scatter plots.
+    Method: Gaussian RBF kernel weighting to REGION CENTROIDS (not individual
+    samples).  Each geographic region is represented by its centroid (mean PC
+    coordinates of its reference samples).  The similarity score to each
+    centroid is exp(-d² / (2σ²)), where d is the variance-weighted Euclidean
+    distance and σ is the median within-region spread (avoiding the heavy-tail
+    flattening of 1/d).
     """
 
     # ── Load PCA data ─────────────────────────────────────────────────────────
@@ -182,7 +181,7 @@ def _plot_pca_knn_ancestry(
         vals = eigenval_df["eigenval"].values[: len(pc_cols)].clip(0)
         total = vals.sum()
         if total > 0:
-            pc_weights = vals / total   # proportional to variance explained
+            pc_weights = vals / total   # proportional to variance among top PCs
 
     # ── Separate user and reference samples ───────────────────────────────────
     user_mask = df["FID"] == "USER"
@@ -207,31 +206,54 @@ def _plot_pca_knn_ancestry(
     ref_df["region"] = ref_df["IID"].map(iid_to_region).fillna("Unknown")
     ref_df = ref_df[ref_df["region"] != "Unknown"]
 
-    # ── Compute region centroids ───────────────────────────────────────────────
+    # ── Compute region centroids and within-region spread ────────────────────
     regions_present = [r for r in ref_df["region"].unique() if r != "USER"]
-    centroids: dict[str, np.ndarray] = {}
-    for region in regions_present:
-        mask = ref_df["region"] == region
-        centroids[region] = ref_df.loc[mask, pc_cols].values.mean(axis=0)
+    if not regions_present:
+        console.print("  [yellow]PCA proximity: no labelled reference regions found — skipping[/yellow]")
+        return
 
-    # ── Inverse distance weighting (variance-weighted Euclidean) ──────────────
-    # d²(region) = Σ_i  w_i * (user_i - centroid_i)²
-    EPS = 1e-9
-    region_scores: dict[str, float] = {}
+    centroids: dict[str, np.ndarray] = {}
+    within_dists: list[float] = []
+    for region in regions_present:
+        pts = ref_df.loc[ref_df["region"] == region, pc_cols].values
+        centroid = pts.mean(axis=0)
+        centroids[region] = centroid
+        if len(pts) > 1:
+            sq = np.sum(pc_weights * (pts - centroid) ** 2, axis=1)
+            within_dists.extend(np.sqrt(sq).tolist())
+
+    # ── Gaussian RBF similarity (variance-weighted Euclidean) ────────────────
+    # score(region) = exp(-d² / (2 * sigma²)), stabilised by subtracting min(d²)
+    sq_dists: dict[str, float] = {}
     for region, centroid in centroids.items():
         diff = user_coords - centroid
-        weighted_sq = np.sum(pc_weights * diff ** 2)
-        dist = np.sqrt(weighted_sq)
-        region_scores[region] = 1.0 / (dist + EPS)
+        sq_dists[region] = float(np.sum(pc_weights * diff ** 2))
+
+    # Bandwidth sigma: median within-region radius (fallback to min non-zero distance)
+    nonzero_within = [d for d in within_dists if d > 1e-12]
+    if nonzero_within:
+        sigma = float(np.median(nonzero_within))
+    else:
+        nonzero_d = [np.sqrt(v) for v in sq_dists.values() if v > 1e-12]
+        sigma = float(np.median(nonzero_d)) * 0.5 if nonzero_d else 1.0
+    sigma = max(sigma, 1e-9)
+
+    min_sq = min(sq_dists.values())
+    region_scores = {
+        r: float(np.exp(-(d2 - min_sq) / (2.0 * sigma * sigma)))
+        for r, d2 in sq_dists.items()
+    }
 
     total_score = sum(region_scores.values())
     ancestry = {r: v / total_score for r, v in region_scores.items()}
 
-    # Drop negligible regions (< 1%)
+    # Drop negligible regions (< 1%) and re-normalise
     ancestry = {r: v for r, v in ancestry.items() if v >= 0.01}
     if not ancestry:
         console.print("  [yellow]PCA proximity: all proportions < 1% — skipping[/yellow]")
         return
+    renorm = sum(ancestry.values())
+    ancestry = {r: v / renorm for r, v in ancestry.items()}
 
     # Sort ascending so longest bar is on top
     present = sorted(ancestry.items(), key=lambda x: x[1])
@@ -266,12 +288,12 @@ def _plot_pca_knn_ancestry(
 
     n_pcs_used = len(pc_cols)
     ax.set_title(
-        f"Ancestry by PCA Proximity  ({n_pcs_used} PCs, variance-weighted centroid distance)",
+        f"PCA Regional Proximity  ({n_pcs_used} PCs, Gaussian centroid similarity)",
         fontsize=12, pad=14, color="#e6edf3",
     )
     fig.text(
         0.5, 0.01,
-        "Inverse distance to region centroids · density-bias-free · "
+        "Gaussian RBF similarity to region centroids · density-bias-free · "
         f"{len(regions)} geographic regions",
         ha="center", fontsize=8, color="#8b949e",
     )
@@ -306,10 +328,11 @@ def _plot_pca(pca_results: dict, ref_dir: str, out_dir: str, pc_x: int = 1, pc_y
     x_label, y_label = f"PC{pc_x}", f"PC{pc_y}"
     if eigenval_df is not None:
         try:
+            n_top = len(eigenval_df)
             x_pct = eigenval_df.iloc[pc_x - 1]["var_pct"]
             y_pct = eigenval_df.iloc[pc_y - 1]["var_pct"]
-            x_label = f"PC{pc_x} ({x_pct:.1f}%)"
-            y_label = f"PC{pc_y} ({y_pct:.1f}%)"
+            x_label = f"PC{pc_x} ({x_pct:.1f}% of top {n_top} PCs)"
+            y_label = f"PC{pc_y} ({y_pct:.1f}% of top {n_top} PCs)"
         except (IndexError, KeyError):
             pass
 
@@ -369,6 +392,11 @@ def _plot_admixture(k: int, q_file: str, fam_file: str, ref_dir: str, out_dir: s
 
     fam_df = pd.read_csv(fam_file, sep=r"\s+", header=None,
                          names=["FID", "IID", "PAT", "MAT", "SEX", "PHEN"])
+    if len(fam_df) != len(q_df):
+        raise ValueError(
+            f"FAM/Q row count mismatch for K={k}: {fam_file} has {len(fam_df)} rows "
+            f"but {q_file} has {len(q_df)} rows."
+        )
     q_df = pd.concat([fam_df[["FID", "IID"]], q_df], axis=1)
 
     labels_df = _load_labels(ref_dir)
@@ -389,7 +417,7 @@ def _plot_admixture(k: int, q_file: str, fam_file: str, ref_dir: str, out_dir: s
     else:
         q_df["region"] = q_df["FID"].apply(lambda x: "USER" if x == "USER" else "Unknown")
 
-    # Build color list — cycle through extras if K > len(_ADMIX_COLORS)
+    # Build color list — cycle cleanly for arbitrarily large K
     if k <= len(_ADMIX_COLORS):
         colors = _ADMIX_COLORS[:k]
     else:
@@ -397,7 +425,8 @@ def _plot_admixture(k: int, q_file: str, fam_file: str, ref_dir: str, out_dir: s
         tab20 = [_cm.tab20(i / 20) for i in range(20)]
         extras = ["#{:02x}{:02x}{:02x}".format(int(r*255), int(g*255), int(b*255))
                   for r, g, b, _ in tab20]
-        colors = (_ADMIX_COLORS + extras)[:k]
+        palette = _ADMIX_COLORS + extras
+        colors = [palette[i % len(palette)] for i in range(k)]
     k_cols  = [f"K{i+1}" for i in range(k)]
 
     fig, ax = plt.subplots(figsize=(max(14, len(q_df) * 0.04), 5))
@@ -451,17 +480,7 @@ def _plot_ancestry_pie(k: int, q_file: str, fam_file: str,
                        ref_dir: str, out_dir: str) -> None:
     """
     Produce a pie chart showing the user's ancestry broken down by geographic
-    region.
-
-    Method
-    ------
-    For each NMF / ADMIXTURE component i we compute its *centroid* — the
-    average proportion of that component across all reference samples belonging
-    to each geographic region.  Each component is then assigned to its dominant
-    region.  The user's Q values are mapped through this assignment to produce
-    a region-level percentage.
-
-    If a component cannot be uniquely assigned (tie), it is split proportionally.
+    region using soft assignment weighted by reference region centroids.
     """
     # ── Load Q and FAM ────────────────────────────────────────────────────────
     q_raw = pd.read_csv(q_file, sep=r"\s+", header=None)
@@ -469,7 +488,10 @@ def _plot_ancestry_pie(k: int, q_file: str, fam_file: str,
     fam_df = pd.read_csv(fam_file, sep=r"\s+", header=None,
                          names=["FID", "IID", "PAT", "MAT", "SEX", "PHEN"])
     if len(fam_df) != len(q_raw):
-        fam_df = fam_df.iloc[:len(q_raw)].reset_index(drop=True)
+        raise ValueError(
+            f"FAM/Q row count mismatch for K={k}: {fam_file} has {len(fam_df)} rows "
+            f"but {q_file} has {len(q_raw)} rows."
+        )
     q_df = pd.concat([fam_df[["FID", "IID"]], q_raw], axis=1)
 
     # ── Load region labels ────────────────────────────────────────────────────
@@ -509,13 +531,6 @@ def _plot_ancestry_pie(k: int, q_file: str, fam_file: str,
             centroid[ri] = ref_df.loc[mask, k_cols].values.mean(axis=0)
 
     # ── Soft assignment (weighted) ────────────────────────────────────────────
-    # Each component i contributes user_q[i] ancestry, split across regions
-    # proportionally to centroid[:, i].  This prevents a component that
-    # represents both Africa and Europe from being incorrectly 100% Africa.
-    #
-    #   weight[r, i] = centroid[r, i] / sum_r(centroid[r, i])
-    #   ancestry[r] += user_q[i] * weight[r, i]  for all i
-    #
     col_sums = centroid.sum(axis=0, keepdims=True).clip(1e-12)
     weights = centroid / col_sums               # shape (n_regions, k)
     ancestry_vec = weights @ user_q             # shape (n_regions,)
@@ -524,11 +539,13 @@ def _plot_ancestry_pie(k: int, q_file: str, fam_file: str,
         r: float(v) for r, v in zip(present_regions, ancestry_vec)
     }
 
-    # Drop negligible regions (< 1%)
+    # Drop negligible regions (< 1%) and re-normalise so legend matches pie slices
     ancestry = {r: v for r, v in ancestry.items() if v > 0.01}
     if not ancestry:
         console.print("  [yellow]Pie chart: all ancestry proportions are zero — skipping[/yellow]")
         return
+    renorm = sum(ancestry.values())
+    ancestry = {r: v / renorm for r, v in ancestry.items()}
 
     # ── Draw pie chart (landscape: pie with legend anchored to the right) ──────
     labels  = list(ancestry.keys())
@@ -575,7 +592,7 @@ def _plot_ancestry_pie(k: int, q_file: str, fam_file: str,
     )
     fig.text(
         0.42, 0.02,
-        "Components assigned to dominant reference population per region",
+        "Soft assignment weighted by reference region component centroids",
         ha="center", fontsize=7.5, color="#8b949e",
     )
     fig.tight_layout(rect=[0, 0.04, 0.72, 1])

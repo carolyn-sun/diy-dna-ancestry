@@ -22,14 +22,17 @@ from rich.console import Console
 console = Console()
 
 
-def _run_plink(args: list[str], step: str) -> None:
+def _run_plink(
+    args: list[str], step: str, check: bool = True
+) -> subprocess.CompletedProcess:
     cmd = ["plink"] + args
     console.print(f"  [dim]$ {' '.join(cmd)}[/dim]")
     result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode not in (0, 3):  # PLINK exit 3 = warning but success
+    if check and result.returncode not in (0, 3):  # PLINK exit 3 = warning but success
         console.print(f"[red]PLINK failed at '{step}' (exit {result.returncode}):[/red]")
         console.print(result.stderr or result.stdout)
         raise RuntimeError(f"PLINK step failed: {step}")
+    return result
 
 
 def _load_bim(bim_path: str) -> pd.DataFrame:
@@ -40,20 +43,41 @@ def _load_bim(bim_path: str) -> pd.DataFrame:
     )
 
 
+def _is_palindromic_series(df: pd.DataFrame) -> pd.Series:
+    """Return boolean mask of strand-ambiguous (A/T or C/G) SNPs."""
+    a1 = df["a1"].astype(str).str.upper()
+    a2 = df["a2"].astype(str).str.upper()
+    return (
+        ((a1 == "A") & (a2 == "T"))
+        | ((a1 == "T") & (a2 == "A"))
+        | ((a1 == "C") & (a2 == "G"))
+        | ((a1 == "G") & (a2 == "C"))
+    )
+
+
 def _align_snp_ids(user_bim: str, ref_bim: str) -> set[str]:
-    """Return common SNP IDs, with automatic fallback to chr:pos matching.
+    """Return common non-palindromic SNP IDs, with automatic fallback to chr:pos matching.
 
     Some VCFs use rsIDs while the reference panel uses 'chr:pos' IDs (or vice
     versa).  When direct name matching yields fewer than 100 hits we fall back
     to matching on (chromosome, base-pair position).  Matched user BIM entries
-    are then *rewritten in place* to use the reference panel's SNP IDs so that
-    downstream --extract calls work correctly.
+    are then rewritten to use the reference panel's SNP IDs so that downstream
+    --extract calls work correctly.  Strand-ambiguous palindromic SNPs (A/T, C/G)
+    are excluded to prevent silent allele inversion during bmerge.
     """
     user_df = _load_bim(user_bim)
     ref_df  = _load_bim(ref_bim)
 
+    # Exclude palindromic (A/T, C/G) SNPs from the candidate reference set
+    ref_non_pal = ref_df[~_is_palindromic_series(ref_df)]
+    n_pal_ref = len(ref_df) - len(ref_non_pal)
+    if n_pal_ref > 0:
+        console.print(
+            f"    [dim]Excluded {n_pal_ref:,} strand-ambiguous (A/T, C/G) SNPs from candidate merge set[/dim]"
+        )
+
     # ── Try direct SNP-ID match first ────────────────────────────────────────
-    common_ids = set(user_df["snp"]) & set(ref_df["snp"])
+    common_ids = set(user_df["snp"]) & set(ref_non_pal["snp"])
     if len(common_ids) >= 100:
         return common_ids
 
@@ -64,15 +88,19 @@ def _align_snp_ids(user_bim: str, ref_bim: str) -> set[str]:
         "(SNP ID format mismatch between VCF and reference panel)[/yellow]"
     )
 
-    # Build a (chrom, pos) → ref_snp_id lookup
-    # Normalise chromosome labels: strip leading 'chr' for comparison
-    ref_df["_chrom_norm"] = ref_df["chrom"].astype(str).str.lstrip("chr")
-    ref_df["_key"] = ref_df["_chrom_norm"] + ":" + ref_df["pos"].astype(str)
-    key_to_ref_snp: dict[str, str] = dict(zip(ref_df["_key"], ref_df["snp"]))
+    # Build a unique (chrom, pos) → ref_snp_id lookup
+    ref_work = ref_non_pal.copy()
+    ref_work["_chrom_norm"] = ref_work["chrom"].astype(str).str.replace(r"^chr", "", regex=True)
+    ref_work["_key"] = ref_work["_chrom_norm"] + ":" + ref_work["pos"].astype(str)
+    ref_work = ref_work.drop_duplicates(subset=["_key"], keep=False)
+    key_to_ref_snp: dict[str, str] = dict(zip(ref_work["_key"], ref_work["snp"]))
 
-    user_df["_chrom_norm"] = user_df["chrom"].astype(str).str.lstrip("chr")
+    user_df["_chrom_norm"] = user_df["chrom"].astype(str).str.replace(r"^chr", "", regex=True)
     user_df["_key"] = user_df["_chrom_norm"] + ":" + user_df["pos"].astype(str)
+    # Avoid mapping duplicate user positions to the same SNP ID
+    dup_user_keys = user_df["_key"].duplicated(keep=False)
     user_df["_new_snp"] = user_df["_key"].map(key_to_ref_snp)
+    user_df.loc[dup_user_keys, "_new_snp"] = pd.NA
 
     matched = user_df[user_df["_new_snp"].notna()].copy()
     if matched.empty:
@@ -93,22 +121,30 @@ def merge_with_hgdp(
     user_bed: str,
     ref_dir: str,
     out_dir: str,
+    maf: float = 0.01,
+    geno: float = 0.05,
+    threads: int = 4,
 ) -> str:
     """
-    Merge the user's LD-pruned dataset with the HGDP reference panel.
+    Merge the user's dataset with the HGDP reference panel and perform
+    post-merge QC & LD pruning.
 
     Args:
         user_bed: User BED prefix (returned by qc.py)
         ref_dir:  HGDP reference panel directory (contains hgdp_pruned.bed/.bim/.fam)
         out_dir:  Working directory
+        maf:      Post-merge minimum allele frequency threshold
+        geno:     Post-merge genotype missingness threshold
+        threads:  Number of PLINK threads
 
     Returns:
-        Path prefix of the merged BED dataset
+        Path prefix of the merged (and LD-pruned) BED dataset
     """
     os.makedirs(out_dir, exist_ok=True)
 
-    ref_prefix    = str(Path(ref_dir) / "hgdp_pruned")
-    merged_prefix = str(Path(out_dir) / "merged")
+    ref_prefix        = str(Path(ref_dir) / "hgdp_pruned")
+    merged_raw_prefix = str(Path(out_dir) / "merged_raw")
+    merged_prefix     = str(Path(out_dir) / "merged")
 
     # Verify reference panel files exist
     for ext in (".bed", ".bim", ".fam"):
@@ -127,7 +163,7 @@ def merge_with_hgdp(
         raise RuntimeError(
             "No common SNPs found between your VCF and the HGDP reference panel.\n"
             "Possible causes:\n"
-            "  • Genome build mismatch — your VCF may be hg38 while HGDP panel is hg19 (or vice versa)\n"
+            "  • Genome build mismatch — your VCF may be hg19 while HGDP panel is hg38 (or vice versa)\n"
             "  • The VCF was not produced by a standard genotyping array\n"
             "Check your VCF header for 'reference' or 'genome_build' metadata."
         )
@@ -150,6 +186,7 @@ def merge_with_hgdp(
         "--bfile", user_bed,
         "--extract", common_list_path,
         "--make-bed", "--out", user_common,
+        "--threads", str(threads),
     ], step="extract user common SNPs")
 
     ref_common = str(Path(out_dir) / "ref_common")
@@ -157,6 +194,7 @@ def merge_with_hgdp(
         "--bfile", ref_prefix,
         "--extract", common_list_path,
         "--make-bed", "--out", ref_common,
+        "--threads", str(threads),
     ], step="extract HGDP common SNPs")
 
     # ── Step 2c: Tag user sample ──────────────────────────────────────────────
@@ -166,22 +204,31 @@ def merge_with_hgdp(
         fam_path, sep=r"\s+", header=None,
         names=["fid", "iid", "pat", "mat", "sex", "phen"],
     )
+    n_user_samples = len(fam_df)
     fam_df["fid"] = "USER"
     fam_df.to_csv(fam_path, sep="\t", header=False, index=False)
 
     # ── Step 2d: bmerge (up to 3 passes) ─────────────────────────────────────
-    # Pass 1: try merging as-is
+    # Pass 1: try merging as-is (PLINK exits with code 7 when generating .missnp)
     # Pass 2: if missnp found, flip those SNPs in the user data and retry
     # Pass 3: if missnp still remain after flipping, exclude them and merge again
     console.print("  [bold]2d[/bold] bmerge: user data + HGDP")
-    _run_plink([
+    missnp_path = merged_raw_prefix + "-merge.missnp"
+    Path(missnp_path).unlink(missing_ok=True)
+
+    res1 = _run_plink([
         "--bfile", ref_common,
         "--bmerge", user_common + ".bed", user_common + ".bim", user_common + ".fam",
-        "--make-bed", "--out", merged_prefix,
+        "--make-bed", "--out", merged_raw_prefix,
         "--allow-no-sex",
-    ], step="bmerge pass 1")
+        "--threads", str(threads),
+    ], step="bmerge pass 1", check=False)
 
-    missnp_path = merged_prefix + "-merge.missnp"
+    if res1.returncode not in (0, 3) and not Path(missnp_path).exists():
+        console.print(f"[red]PLINK failed at 'bmerge pass 1' (exit {res1.returncode}):[/red]")
+        console.print(res1.stderr or res1.stdout)
+        raise RuntimeError("PLINK step failed: bmerge pass 1")
+
     if Path(missnp_path).exists():
         n_missnp = sum(1 for _ in open(missnp_path))
         console.print(
@@ -194,24 +241,30 @@ def merge_with_hgdp(
             "--flip", missnp_path,
             "--make-bed", "--out", user_flip,
             "--allow-no-sex",
+            "--threads", str(threads),
         ], step="strand flip")
 
         # Remove stale missnp file before pass 2
         Path(missnp_path).unlink(missing_ok=True)
 
-        _run_plink([
+        res2 = _run_plink([
             "--bfile", ref_common,
             "--bmerge", user_flip + ".bed", user_flip + ".bim", user_flip + ".fam",
-            "--make-bed", "--out", merged_prefix,
+            "--make-bed", "--out", merged_raw_prefix,
             "--allow-no-sex",
-        ], step="bmerge pass 2")
+            "--threads", str(threads),
+        ], step="bmerge pass 2", check=False)
 
-        # If missnp still exists after flipping, those are ambiguous SNPs
-        # (A/T or C/G strand-ambiguous) that cannot be resolved — exclude them
+        if res2.returncode not in (0, 3) and not Path(missnp_path).exists():
+            console.print(f"[red]PLINK failed at 'bmerge pass 2' (exit {res2.returncode}):[/red]")
+            console.print(res2.stderr or res2.stdout)
+            raise RuntimeError("PLINK step failed: bmerge pass 2")
+
+        # If missnp still exists after flipping, exclude those unresolved SNPs
         if Path(missnp_path).exists():
             n_remaining = sum(1 for _ in open(missnp_path))
             console.print(
-                f"  [yellow]{n_remaining:,} ambiguous SNPs still unresolved — excluding them[/yellow]"
+                f"  [yellow]{n_remaining:,} SNPs still unresolved — excluding them[/yellow]"
             )
 
             user_clean = str(Path(out_dir) / "user_clean")
@@ -220,7 +273,8 @@ def merge_with_hgdp(
                 "--exclude", missnp_path,
                 "--make-bed", "--out", user_clean,
                 "--allow-no-sex",
-            ], step="exclude ambiguous SNPs")
+                "--threads", str(threads),
+            ], step="exclude unresolved SNPs")
 
             ref_clean = str(Path(out_dir) / "ref_clean")
             _run_plink([
@@ -228,33 +282,77 @@ def merge_with_hgdp(
                 "--exclude", missnp_path,
                 "--make-bed", "--out", ref_clean,
                 "--allow-no-sex",
-            ], step="exclude ambiguous SNPs from ref")
+                "--threads", str(threads),
+            ], step="exclude unresolved SNPs from ref")
 
             Path(missnp_path).unlink(missing_ok=True)
 
             _run_plink([
                 "--bfile", ref_clean,
                 "--bmerge", user_clean + ".bed", user_clean + ".bim", user_clean + ".fam",
-                "--make-bed", "--out", merged_prefix,
+                "--make-bed", "--out", merged_raw_prefix,
                 "--allow-no-sex",
+                "--threads", str(threads),
             ], step="bmerge pass 3")
 
     from dna.qc import _count_samples, _count_variants
-    n_sam = _count_samples(merged_prefix)
-    n_snp = _count_variants(merged_prefix)
+    n_sam_raw = _count_samples(merged_raw_prefix)
+    n_snp_raw = _count_variants(merged_raw_prefix)
 
-    if n_sam == 0 or n_snp == 0:
+    if n_sam_raw == 0 or n_snp_raw == 0:
         raise RuntimeError(
-            f"Merge produced an empty dataset ({n_sam} samples, {n_snp} SNPs).\n"
+            f"Merge produced an empty dataset ({n_sam_raw} samples, {n_snp_raw} SNPs).\n"
             "This usually means all SNPs were excluded during strand-flip resolution.\n"
             "Possible causes:\n"
             "  • Genome build mismatch (hg19 vs hg38) — positions don't truly overlap\n"
             "  • The reference panel HGDP BIM uses a different allele coding\n"
-            "Check results/work/merged.log for details."
+            "Check results/work/merged_raw.log for details."
         )
+
+    # ── Step 2e: Post-merge population QC & LD pruning ────────────────────────
+    # Applying --maf and --indep-pairwise on the merged dataset (user + ~3k ref)
+    # ensures independent SNPs for PCA & ADMIXTURE without dropping user
+    # homozygous genotypes.
+    console.print(
+        f"  [bold]2e[/bold] Post-merge QC & LD pruning (geno={geno}, maf={maf}, r²<0.2)"
+    )
+    ld_prefix = str(Path(out_dir) / "merged_ld")
+    ld_res = _run_plink([
+        "--bfile", merged_raw_prefix,
+        "--geno", str(geno),
+        "--maf", str(maf),
+        "--indep-pairwise", "50", "10", "0.2",
+        "--out", ld_prefix,
+        "--allow-no-sex",
+        "--threads", str(threads),
+    ], step="post-merge LD pruning", check=False)
+
+    prune_in = ld_prefix + ".prune.in"
+    if ld_res.returncode in (0, 3) and Path(prune_in).exists() and Path(prune_in).stat().st_size > 0:
+        _run_plink([
+            "--bfile", merged_raw_prefix,
+            "--extract", prune_in,
+            "--make-bed", "--out", merged_prefix,
+            "--allow-no-sex",
+            "--threads", str(threads),
+        ], step="extract post-merge LD-pruned SNPs")
+    else:
+        console.print(
+            "  [yellow]Post-merge LD pruning produced no output — using unpruned merged dataset[/yellow]"
+        )
+        _run_plink([
+            "--bfile", merged_raw_prefix,
+            "--make-bed", "--out", merged_prefix,
+            "--allow-no-sex",
+            "--threads", str(threads),
+        ], step="copy merged dataset")
+
+    n_sam = _count_samples(merged_prefix)
+    n_snp = _count_variants(merged_prefix)
 
     console.print(
         f"  [green]✓[/green] Merged: {n_sam} samples "
-        f"({n_sam - 1} HGDP reference + 1 user), {n_snp:,} SNPs"
+        f"({n_sam - n_user_samples} HGDP reference + {n_user_samples} user), "
+        f"{n_snp:,} LD-pruned SNPs"
     )
     return merged_prefix
