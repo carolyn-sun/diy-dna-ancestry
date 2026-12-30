@@ -25,7 +25,7 @@ def _run_plink(args: list[str], step: str) -> None:
     cmd = ["plink"] + args
     console.print(f"  [dim]$ {' '.join(cmd)}[/dim]")
     result = subprocess.run(cmd, capture_output=True, text=True)
-    if result.returncode != 0:
+    if result.returncode not in (0, 3):  # PLINK exit 3 = warning but success
         console.print(f"[red]PLINK failed at '{step}' (exit {result.returncode}):[/red]")
         console.print(result.stderr or result.stdout)
         raise RuntimeError(f"PLINK step failed: {step}")
@@ -74,19 +74,19 @@ def run_pca(
         names=["FID", "IID"] + pc_cols,
     )
 
-    # Parse .eigenval (variance explained)
+    # Parse .eigenval (relative share among the top n_pcs computed eigenvalues)
     eigenval_df = pd.read_csv(eigenval_path, header=None, names=["eigenval"])
     total_var = eigenval_df["eigenval"].sum()
     eigenval_df["var_pct"] = eigenval_df["eigenval"] / total_var * 100
 
-    # Print variance-explained summary
-    console.print(f"\n  {'PC':<6} {'Var%':<12} {'Cumulative':<10}")
-    console.print(f"  {'─' * 32}")
+    # Print relative variance summary
+    console.print(f"\n  {'PC':<6} {'RelVar%(top' + str(n_pcs) + ')':<16} {'Cumulative':<10}")
+    console.print(f"  {'─' * 36}")
     cumsum = 0.0
     for i, row in eigenval_df.head(5).iterrows():
         cumsum += row["var_pct"]
-        console.print(f"  PC{i+1:<4} {row['var_pct']:>7.2f}%     {cumsum:>7.2f}%")
-    console.print(f"  {'─' * 32}")
+        console.print(f"  PC{i+1:<4} {row['var_pct']:>10.2f}%      {cumsum:>7.2f}%")
+    console.print(f"  {'─' * 36}")
 
     n_user = (eigenvec_df["FID"] == "USER").sum()
     console.print(

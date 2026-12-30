@@ -33,22 +33,24 @@ def test_count_variants_missing_file(tmp_path):
 
 
 def test_qc_calls_plink(tmp_path):
-    """验证 run_qc 依次调用 PLINK 的四个步骤。"""
-    import subprocess
-
+    """Verify run_qc runs all four PLINK steps for multi-sample VCFs."""
     vcf = tmp_path / "test.vcf"
     vcf.write_text("##fileformat=VCFv4.1\n")
 
-    # 模拟 PLINK 成功，并创建必要的输出文件
+    recorded_cmds = []
+
     def fake_plink(cmd, **kwargs):
+        recorded_cmds.append(cmd)
         out_prefix = None
         for i, arg in enumerate(cmd):
             if arg == "--out":
                 out_prefix = cmd[i + 1]
         if out_prefix:
             Path(out_prefix + ".bed").touch()
-            Path(out_prefix + ".bim").write_text("1\trs1\t0\t100\tA\tT\n")
-            Path(out_prefix + ".fam").write_text("S1 S1 0 0 1 -9\n")
+            Path(out_prefix + ".bim").write_text("1\trs1\t0\t100\tA\tG\n")
+            Path(out_prefix + ".fam").write_text(
+                "S1 S1 0 0 1 -9\nS2 S2 0 0 2 -9\n"
+            )
             if "_ld" in out_prefix:
                 Path(out_prefix + ".prune.in").write_text("rs1\n")
         return MagicMock(returncode=0, stdout="", stderr="")
@@ -61,3 +63,39 @@ def test_qc_calls_plink(tmp_path):
             geno=0.05, maf=0.01, hwe=1e-6, threads=1,
         )
     assert result.endswith("_pruned")
+    assert len(recorded_cmds) == 4
+    assert "--maf" in recorded_cmds[1]
+    assert "--hwe" in recorded_cmds[1]
+
+
+def test_qc_single_sample_skips_maf_hwe_and_ld(tmp_path):
+    """Single-sample VCF must skip --maf, --hwe, and LD pruning to preserve homozygous calls."""
+    vcf = tmp_path / "single.vcf"
+    vcf.write_text("##fileformat=VCFv4.1\n")
+
+    recorded_cmds = []
+
+    def fake_plink(cmd, **kwargs):
+        recorded_cmds.append(cmd)
+        out_prefix = None
+        for i, arg in enumerate(cmd):
+            if arg == "--out":
+                out_prefix = cmd[i + 1]
+        if out_prefix:
+            Path(out_prefix + ".bed").touch()
+            Path(out_prefix + ".bim").write_text("1\trs1\t0\t100\tA\tG\n")
+            Path(out_prefix + ".fam").write_text("S1 S1 0 0 1 -9\n")
+        return MagicMock(returncode=0, stdout="", stderr="")
+
+    with patch("subprocess.run", side_effect=fake_plink):
+        from dna.qc import run_qc
+        result = run_qc(
+            vcf_path=str(vcf),
+            out_dir=str(tmp_path / "work"),
+            geno=0.05, maf=0.01, hwe=1e-6, threads=1,
+        )
+    assert result.endswith("_qc")
+    assert len(recorded_cmds) == 2
+    assert "--maf" not in recorded_cmds[1]
+    assert "--hwe" not in recorded_cmds[1]
+    assert "just-acgt" in recorded_cmds[1]

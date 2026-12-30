@@ -93,6 +93,7 @@ def run_qc(
     console.print("  [bold]1a[/bold] VCF → PLINK BED")
     _run_plink([
         "--vcf", vcf_path,
+        "--biallelic-only", "strict",
         "--make-bed",
         "--out", prefix + "_raw",
         "--allow-extra-chr",   # allow non-standard chromosome names (e.g. 23andMe)
@@ -105,18 +106,29 @@ def run_qc(
     console.print(f"    Raw: {n_sam_raw} samples, {n_snp_raw:,} SNPs")
 
     # ── Step 1b: QC filtering ─────────────────────────────────────────────────
-    console.print(f"  [bold]1b[/bold] QC filtering (geno={geno}, maf={maf}, hwe={hwe:.0e})")
-    _run_plink([
+    # For a single-sample VCF, --maf drops 100% of homozygous (0/0, 1/1) sites
+    # (whose MAF is 0 in N=1) and --hwe is statistically meaningless.
+    # Population-level --maf and LD pruning are applied after merging with HGDP.
+    qc_args = [
         "--bfile", prefix + "_raw",
         "--geno", str(geno),
-        "--maf",  str(maf),
-        "--hwe",  str(hwe),
-        "--autosome",          # autosomes only (chr 1–22)
-        "--snps-only",         # exclude INDELs
+        "--autosome",                # autosomes only (chr 1–22)
+        "--snps-only", "just-acgt",  # exclude INDELs and non-ACGT alleles
+    ]
+    if n_sam_raw >= 2:
+        console.print(f"  [bold]1b[/bold] QC filtering (geno={geno}, maf={maf}, hwe={hwe:.0e})")
+        qc_args += ["--maf", str(maf), "--hwe", str(hwe)]
+    else:
+        console.print(
+            f"  [bold]1b[/bold] QC filtering (geno={geno}; "
+            "[yellow]--maf and --hwe skipped for single-sample VCF to preserve homozygous genotypes[/yellow])"
+        )
+    qc_args += [
         "--make-bed",
         "--out", prefix + "_qc",
         "--threads", str(threads),
-    ], step="QC filtering")
+    ]
+    _run_plink(qc_args, step="QC filtering")
 
     n_snp_qc = _count_variants(prefix + "_qc")
     console.print(f"    After QC: {n_snp_qc:,} SNPs retained")
@@ -131,14 +143,14 @@ def run_qc(
 
     # ── Step 1c: LD pruning ───────────────────────────────────────────────────
     # PLINK --indep-pairwise requires ≥2 founders to compute SNP correlations.
-    # With a single sample we skip this step and use the QC-filtered set directly;
-    # the merge step will intersect with the already-LD-pruned HGDP panel anyway.
+    # With a single sample we skip this step here; post-merge LD pruning is
+    # performed on the combined user + HGDP dataset in merge.py.
     n_sam_qc = _count_samples(prefix + "_qc")
     if n_sam_qc < 2:
         console.print(
             "  [bold]1c[/bold] LD pruning [yellow]skipped[/yellow] "
             f"(only {n_sam_qc} sample — PLINK requires ≥2 for LD calculation; "
-            "HGDP merge will handle SNP selection)"
+            "LD pruning will run after merging with HGDP)"
         )
         console.print(
             "  [bold]1d[/bold] Extract pruned SNP set [yellow]skipped[/yellow]"

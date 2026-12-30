@@ -15,11 +15,9 @@ Files:
 
 from __future__ import annotations
 
-import hashlib
 import os
 import tarfile
 from pathlib import Path
-from typing import NamedTuple
 
 import requests
 from rich.console import Console
@@ -51,20 +49,14 @@ _LABELS_LOCAL_NAME = "hgdp_pop_labels.tsv"
 # Low-level helpers
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _md5_file(path: Path) -> str:
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
 
 def _download_file(url: str, dest: Path, label: str, force: bool = False) -> bool:
-    """Stream-download a file with a rich progress bar. Returns True on success."""
+    """Stream-download a file atomically with a rich progress bar. Returns True on success."""
     if dest.exists() and not force:
         console.print(f"  [dim]Already exists, skipping: {dest.name}[/dim]")
         return True
 
+    tmp_dest = dest.with_name(dest.name + ".tmp")
     try:
         with requests.get(url, stream=True, timeout=60) as resp:
             resp.raise_for_status()
@@ -80,30 +72,41 @@ def _download_file(url: str, dest: Path, label: str, force: bool = False) -> boo
                 transient=True,
             ) as progress:
                 task = progress.add_task(label, total=total or None)
-                with open(dest, "wb") as fh:
+                with open(tmp_dest, "wb") as fh:
                     for chunk in resp.iter_content(chunk_size=65536):
                         fh.write(chunk)
                         progress.advance(task, len(chunk))
 
+        tmp_dest.replace(dest)
         size_mb = dest.stat().st_size / 1e6
         console.print(f"  [green]✓[/green] {dest.name}  ({size_mb:.1f} MB)")
         return True
 
-    except requests.RequestException as exc:
-        console.print(f"  [red]✗ Download failed: {dest.name}[/red]  {exc}")
-        if dest.exists():
-            dest.unlink()
-        return False
+    except BaseException as exc:
+        if tmp_dest.exists():
+            tmp_dest.unlink(missing_ok=True)
+        if isinstance(exc, requests.RequestException):
+            console.print(f"  [red]✗ Download failed: {dest.name}[/red]  {exc}")
+            return False
+        raise
 
 
 def _extract_tar(archive: Path, dest_dir: Path) -> list[Path]:
-    """Extract a .tar.gz archive; return paths of extracted files."""
+    """Safely extract a .tar.gz archive; return paths of extracted files."""
     console.print(f"  Extracting {archive.name} ...")
     extracted: list[Path] = []
+    dest_resolved = dest_dir.resolve()
     with tarfile.open(archive, "r:gz") as tf:
-        for member in tf.getmembers():
-            tf.extract(member, path=dest_dir)
-            extracted.append(dest_dir / member.name)
+        members = tf.getmembers()
+        for member in members:
+            target = (dest_resolved / member.name).resolve()
+            if not str(target).startswith(str(dest_resolved) + os.sep) and target != dest_resolved:
+                raise RuntimeError(f"Unsafe path in archive: {member.name}")
+        try:
+            tf.extractall(path=dest_dir, filter="data")
+        except TypeError:
+            tf.extractall(path=dest_dir, members=members)
+        extracted = [dest_dir / m.name for m in members]
     console.print(f"  [green]✓[/green] Extracted {len(extracted)} file(s)")
     return extracted
 
@@ -111,23 +114,28 @@ def _extract_tar(archive: Path, dest_dir: Path) -> list[Path]:
 def _find_bed_prefix(dest_dir: Path) -> Path | None:
     """Locate the .bed file and return its prefix (without extension)."""
     for bed in dest_dir.rglob("*.bed"):
-        return bed.with_suffix("")   # strip .bed
-    return None
+        if bed.stem != "hgdp_pruned":
+            return bed.with_suffix("")
+    canon = dest_dir / "hgdp_pruned.bed"
+    return canon.with_suffix("") if canon.exists() else None
 
 
-def _rename_to_canonical(bed_prefix: Path, dest_dir: Path) -> Path:
+def _rename_to_canonical(bed_prefix: Path, dest_dir: Path, force: bool = False) -> Path:
     """
     Rename BED/BIM/FAM to a fixed name 'hgdp_pruned.*' so downstream code
     can always reference the same prefix.
     """
     canon = dest_dir / "hgdp_pruned"
-    if canon.with_suffix(".bed").exists():
+    if bed_prefix.resolve() == canon.resolve():
+        return canon
+    if canon.with_suffix(".bed").exists() and not force:
         return canon  # already renamed
     for ext in (".bed", ".bim", ".fam"):
         src = bed_prefix.with_suffix(ext)
         dst = canon.with_suffix(ext)
-        if src.exists() and not dst.exists():
-            src.rename(dst)
+        if src.exists():
+            if force or not dst.exists():
+                src.replace(dst)
     return canon
 
 
@@ -197,7 +205,7 @@ def download_hgdp(out_dir: str = "data/hgdp", force: bool = False) -> Path:
                 f"Extracted files: {[p.name for p in extracted]}"
             )
 
-        canon_prefix = _rename_to_canonical(bed_prefix, dest_dir)
+        canon_prefix = _rename_to_canonical(bed_prefix, dest_dir, force=force)
 
         # Remove archive to save disk space
         archive_path.unlink(missing_ok=True)

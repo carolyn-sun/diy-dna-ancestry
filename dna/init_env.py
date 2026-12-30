@@ -93,19 +93,26 @@ def _check_tool(name: str, version_flag: str = "--version") -> ToolStatus:
 # Aggregate check
 # ──────────────────────────────────────────────────────────────────────────────
 
-def run_check(verbose: bool = True) -> bool:
-    """Run all environment checks. Returns True if all pass."""
+def run_check(verbose: bool = True, admixture_bin: str = "admixture") -> bool:
+    """Run all environment checks. Returns True if required tools pass."""
+    py_status    = _check_python()
+    conda_status = _check_conda()
+    plink_status = _check_tool("plink")
+    admix_status = _check_tool(admixture_bin)
+
     statuses: list[ToolStatus] = [
-        _check_python(),
-        _check_conda(),
-        _check_tool("plink"),
-        _check_tool("admixture"),
+        py_status,
+        conda_status,
+        plink_status,
+        admix_status,
     ]
 
     if verbose:
         _print_table(statuses)
 
-    all_ok = all(s.ok for s in statuses)
+    # Conda is recommended, but if Python, PLINK, and ADMIXTURE are all
+    # available (e.g. mamba, Homebrew, Docker, or custom binary), allow running.
+    all_ok = py_status.ok and plink_status.ok and admix_status.ok
 
     if verbose:
         if all_ok:
