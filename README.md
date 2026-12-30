@@ -111,6 +111,24 @@ matching region labels. Both clustering runs used the same 500 reference
 samples, including 71 with unknown labels. These limitations motivate showing
 the scatter plots and raw counts first.
 
+## How stable are the nearest references?
+
+Run the [PCA sensitivity experiments](docs/sensitivity.md) on the saved
+`work/merged.{bed,bim,fam}` from a single-sample run. Start with a short check.
+
+```sh
+dna sensitivity --results results/sample --repeats 3
+# Or rebuild the Docker image and run the same check
+docker compose build dna
+docker compose run --rm dna sensitivity --results results/sample --repeats 3
+```
+
+Open `results/sample/sensitivity/index.html` locally. Compare the nearest
+reference labels across PC counts, random SNP subsets and equal-sized groups
+with a matched random control. The standard labels support global and Asian
+panels. For East Asian subgroups, supply the [optional detailed labels](docs/sensitivity.md#reference-labels).
+The calculation runs offline and the report contains sensitive sample coordinates in plots.
+
 ## Optional diagnostics
 
 ```sh
