@@ -12,6 +12,7 @@ Returns the LD-pruned BED prefix (without the .bed extension).
 
 from __future__ import annotations
 
+import gzip
 import os
 import subprocess
 from pathlib import Path
@@ -24,6 +25,28 @@ console = Console()
 # ──────────────────────────────────────────────────────────────────────────────
 # Internal helpers
 # ──────────────────────────────────────────────────────────────────────────────
+
+def _check_reference_calls(vcf_path: str) -> None:
+    """Flag a common source of selection bias in single-sample variant exports."""
+    with open(vcf_path, "rb") as raw:
+        compressed = raw.read(2) == b"\x1f\x8b"
+    opener = gzip.open if compressed else open
+    with opener(vcf_path, "rt") as lines:
+        for line in lines:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip().split("\t")
+            if len(fields) != 10 or len(fields[3]) != 1 or fields[4] not in ("A", "C", "G", "T"):
+                continue
+            gt = dict(zip(fields[8].split(":"), fields[9].split(":"))).get("GT")
+            if gt in ("0/0", "0|0"):
+                return
+    console.print(
+        "[yellow]Warning: no homozygous reference SNP calls (0/0 or 0|0) found. "
+        "Variant-only input can shift PCA and cluster weights. "
+        "Prefer genotyping covered panel sites. Never fill missing sites with 0/0.[/yellow]"
+    )
+
 
 def _run_plink(args: list[str], step: str) -> None:
     """Run a PLINK command; raise RuntimeError on failure.
@@ -104,6 +127,9 @@ def run_qc(
     n_snp_raw = _count_variants(prefix + "_raw")
     n_sam_raw = _count_samples(prefix + "_raw")
     console.print(f"    Raw: {n_sam_raw} samples, {n_snp_raw:,} SNPs")
+
+    if n_sam_raw == 1:
+        _check_reference_calls(vcf_path)
 
     # ── Step 1b: QC filtering ─────────────────────────────────────────────────
     # For a single-sample VCF, --maf drops 100% of homozygous (0/0, 1/1) sites

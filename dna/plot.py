@@ -18,6 +18,7 @@ matplotlib.use("Agg")  # headless — no display window
 
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+from matplotlib.lines import Line2D
 import numpy as np
 import pandas as pd
 from rich.console import Console
@@ -147,20 +148,7 @@ def _save(fig: plt.Figure, path: str) -> None:
 # PCA proximity ancestry chart — Gaussian RBF kernel to region centroids
 # ──────────────────────────────────────────────────────────────────────────────
 
-def _plot_pca_knn_ancestry(
-    pca_results: dict, ref_dir: str, out_dir: str, n_neighbors: int = 30
-) -> None:
-    """
-    Estimate regional proximity from the user's position in PC space.
-
-    Method: Gaussian RBF kernel weighting to REGION CENTROIDS (not individual
-    samples).  Each geographic region is represented by its centroid (mean PC
-    coordinates of its reference samples).  The similarity score to each
-    centroid is exp(-d² / (2σ²)), where d is the variance-weighted Euclidean
-    distance and σ is the median within-region spread (avoiding the heavy-tail
-    flattening of 1/d).
-    """
-
+def _coordinates(pca_results: dict):
     # ── Load PCA data ─────────────────────────────────────────────────────────
     if "eigenvec_df" in pca_results:
         df = pca_results["eigenvec_df"]
@@ -182,6 +170,51 @@ def _plot_pca_knn_ancestry(
         total = vals.sum()
         if total > 0:
             pc_weights = vals / total   # proportional to variance among top PCs
+
+    return df, pc_cols, pc_weights
+
+
+def _write_neighbors(pca_results: dict, ref_dir: str, out_dir: str) -> None:
+    """Count reference labels among the closest points, keeping unlabelled neighbors."""
+    df, cols, weights = _coordinates(pca_results)
+    user = df["FID"] == "USER"
+    if user.sum() != 1 or user.all():
+        console.print("[yellow]Neighbor counts require one user and reference samples.[/yellow]")
+        return
+    labels = _load_labels(ref_dir)
+    lookup = {}
+    if labels is not None and {"sample_id", "region"} <= set(labels):
+        lookup = dict(zip(labels["sample_id"], labels["region"]))
+    refs = df.loc[~user]
+    regions = refs["IID"].map(lookup).fillna("Unknown")
+    diff = refs[cols].to_numpy() - df.loc[user, cols].to_numpy()[0]
+    nearest = np.argsort((diff ** 2) @ weights, kind="stable")[:30]
+    counts = regions.value_counts().rename("panel_count").to_frame()
+    counts["neighbor_count"] = regions.iloc[nearest].value_counts().reindex(counts.index, fill_value=0)
+    counts.index.name = "region"
+    counts = counts.sort_values("neighbor_count", ascending=False)
+    counts.to_csv(Path(out_dir) / "pca_neighbors.tsv", sep="\t", index_label="region")
+    console.print(f"  Closest {len(nearest)} reference samples by weighted PCA distance "
+                  f"({len(cols)} PCs, {len(refs)} references, {(regions == 'Unknown').sum()} unlabelled)")
+    console.print(counts.to_string())
+    console.print("  Counts depend on reference sampling. They do not estimate ancestry fractions.")
+
+
+def _plot_pca_knn_ancestry(
+    pca_results: dict, ref_dir: str, out_dir: str, n_neighbors: int = 30
+) -> None:
+    """
+    Estimate regional proximity from the user's position in PC space.
+
+    Method: Gaussian RBF kernel weighting to REGION CENTROIDS (not individual
+    samples).  Each geographic region is represented by its centroid (mean PC
+    coordinates of its reference samples).  The similarity score to each
+    centroid is exp(-d² / (2σ²)), where d is the variance-weighted Euclidean
+    distance and σ is the median within-region spread (avoiding the heavy-tail
+    flattening of 1/d).
+    """
+
+    df, pc_cols, pc_weights = _coordinates(pca_results)
 
     # ── Separate user and reference samples ───────────────────────────────────
     user_mask = df["FID"] == "USER"
@@ -281,8 +314,7 @@ def _plot_pca_knn_ancestry(
     ax.set_xlim(0, max(values) * 1.28)
     ax.xaxis.set_visible(False)
     ax.tick_params(colors="#8b949e", labelsize=11)
-    ax.set_yticklabels([r.replace("_", " ") for r in regions],
-                       color="#e6edf3", fontsize=11)
+    ax.tick_params(axis="y", colors="#e6edf3")
     for spine in ax.spines.values():
         spine.set_edgecolor("#30363d")
 
@@ -293,8 +325,7 @@ def _plot_pca_knn_ancestry(
     )
     fig.text(
         0.5, 0.01,
-        "Gaussian RBF similarity to region centroids · density-bias-free · "
-        f"{len(regions)} geographic regions",
+        "Normalized similarity after a 1% cutoff. These scores do not estimate ancestry fractions.",
         ha="center", fontsize=8, color="#8b949e",
     )
     fig.tight_layout(rect=[0, 0.05, 1, 1])
@@ -363,8 +394,10 @@ def _plot_pca(pca_results: dict, ref_dir: str, out_dir: str, pc_x: int = 1, pc_y
     patches = [mpatches.Patch(color=REGION_PALETTE.get(r, REGION_PALETTE["Unknown"]), label=r)
                for r in sorted(seen_regions) if r in REGION_PALETTE]
     if mask_user.any():
-        patches.append(mpatches.Patch(color=REGION_PALETTE["USER"], label="Your sample ★"))
-    ax.legend(handles=patches, loc="upper right", fontsize=8, framealpha=0.8, ncol=2)
+        patches.append(Line2D([], [], linestyle="", marker="*", markersize=13,
+                              color=REGION_PALETTE["USER"], label="Your sample"))
+    ax.legend(handles=patches, loc="upper center", bbox_to_anchor=(0.5, -0.10),
+              fontsize=8, ncol=4, frameon=False)
 
     ax.set_xlabel(x_label)
     ax.set_ylabel(y_label)
@@ -465,7 +498,7 @@ def _plot_admixture(k: int, q_file: str, fam_file: str, ref_dir: str, out_dir: s
     ax.set_yticklabels(["0%", "25%", "50%", "75%", "100%"])
     ax.set_xticks([])
     ax.set_title(f"ADMIXTURE unsupervised clustering (K={k}) — {len(q_df)} samples")
-    ax.set_ylabel("Ancestry proportion")
+    ax.set_ylabel("Component weight")
     ax.legend(loc="upper left", fontsize=8, ncol=min(k, 5),
               framealpha=0.8, bbox_to_anchor=(0, 1.15))
     fig.tight_layout()
@@ -587,12 +620,12 @@ def _plot_ancestry_pie(k: int, q_file: str, fam_file: str,
     )
 
     ax.set_title(
-        f"Estimated Ancestry Composition (K={k})",
+        f"Experimental regional scores (K={k})",
         fontsize=13, pad=10, color="#e6edf3",
     )
     fig.text(
         0.42, 0.02,
-        "Soft assignment weighted by reference region component centroids",
+        "Normalized model weights after a 1% cutoff. These scores do not estimate ancestry fractions.",
         ha="center", fontsize=7.5, color="#8b949e",
     )
     fig.tight_layout(rect=[0, 0.04, 0.72, 1])
@@ -646,9 +679,10 @@ def make_all_plots(
     ref_dir: str,
     user_vcf: Optional[str],
     out_dir: str,
+    regional_scores: bool = False,
 ) -> None:
     """
-    Generate all plots.
+    Generate PCA plots and requested diagnostics.
 
     Args:
         pca_results:   Dict from pca.run_pca()
@@ -665,45 +699,31 @@ def make_all_plots(
     console.print("  [bold]Plot: PCA (PC3 vs PC4)[/bold]")
     _plot_pca(pca_results, ref_dir=ref_dir, out_dir=out_dir, pc_x=3, pc_y=4)
 
-    console.print("  [bold]Plot: Ancestry by PCA proximity (KNN)[/bold]")
-    _plot_pca_knn_ancestry(pca_results, ref_dir=ref_dir, out_dir=out_dir, n_neighbors=30)
+    _write_neighbors(pca_results, ref_dir, out_dir)
+    if regional_scores:
+        console.print("  [yellow]Experimental regional scores cannot establish family ancestry.[/yellow]")
+        _plot_pca_knn_ancestry(pca_results, ref_dir=ref_dir, out_dir=out_dir)
 
-    # Locate FAM file — prefer the one stored in result (matches Q row count)
-    merged_fam = None
-    if admix_results:
-        first = next(iter(admix_results.values()))
-        # _run_admixture_k / _run_nmf_fallback embed the correct fam_file path
-        if "fam_file" in first and Path(first["fam_file"]).exists():
-            merged_fam = first["fam_file"]
-        else:
-            stem = Path(first["q_file"]).stem.rsplit(".", 2)[0]
-            for candidate in [
-                str(Path(first["q_file"]).parent / (stem + ".fam")),
-                str(Path(first["q_file"]).parent.parent / "work" / "admix_sub.fam"),
-                str(Path(first["q_file"]).parent.parent / "work" / "admix_input.fam"),
-                str(Path(first["q_file"]).parent.parent / "work" / "merged.fam"),
-            ]:
-                if Path(candidate).exists():
-                    merged_fam = candidate
-                    break
-    # ── Determine best K (lowest CV error) — pie chart only for this K ──────
-    best_k: int | None = None
-    if admix_results:
-        ks_with_cv = {k: r["cv_error"] for k, r in admix_results.items()
-                      if r.get("cv_error") is not None}
-        if ks_with_cv:
-            best_k = min(ks_with_cv, key=ks_with_cv.__getitem__)
-        else:
-            best_k = max(admix_results.keys())
-
+    cv = {k: r["cv_error"] for k, r in admix_results.items() if r.get("cv_error") is not None}
+    best_k = min(cv, key=cv.get) if cv else None
     for k, result in sorted(admix_results.items()):
         console.print(f"  [bold]Plot: ADMIXTURE K={k}[/bold]")
+        q = Path(result["q_file"])
+        work = q.parent.parent / "work"
+        candidates = [q.parent / (q.stem.rsplit(".", 1)[0] + ".fam"), q.parent / "merged.fam",
+                      work / "admix_sub.fam", work / "admix_input.fam", work / "merged.fam"]
+        if result.get("fam_file"):
+            candidates.insert(0, Path(result["fam_file"]))
+        with q.open() as rows:
+            expected = sum(bool(line.strip()) for line in rows)
+        merged_fam = next((str(f) for f in candidates if f.is_file()
+                           and len(f.read_text().strip().splitlines()) == expected), None)
         if merged_fam:
             _plot_admixture(k=k, q_file=result["q_file"], fam_file=merged_fam,
                             ref_dir=ref_dir, out_dir=out_dir)
-            if k == best_k:
+            if regional_scores and k == best_k:
                 console.print(
-                    f"  [bold]Plot: Ancestry pie K={k}[/bold]"
+                    f"  [bold]Plot: Regional scores K={k}[/bold]"
                     " [green](best K — lowest CV error)[/green]"
                 )
                 _plot_ancestry_pie(k=k, q_file=result["q_file"], fam_file=merged_fam,
@@ -713,13 +733,10 @@ def make_all_plots(
                 f"  [yellow]merged.fam not found — skipping K={k} bar chart[/yellow]"
             )
 
-    if len(admix_results) > 1:
+    if len(cv) > 1:
         console.print("  [bold]Plot: CV Error curve[/bold]")
         _plot_cv_error(admix_results, out_dir=out_dir)
 
     console.print(f"\n  [bold green]All plots saved to: {os.path.abspath(out_dir)}[/bold green]")
-    if best_k is not None:
-        console.print(
-            f"  [dim]Best K = {best_k} (lowest CV error) — "
-            "use this K's pie chart as the primary ancestry estimate.[/dim]"
-        )
+    if len(cv) > 1:
+        console.print(f"  Lowest reported CV error among tested models: K={best_k}")

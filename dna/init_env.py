@@ -84,7 +84,7 @@ def _check_tool(name: str, version_flag: str = "--version") -> ToolStatus:
         raw = (result.stdout or result.stderr or "").strip().splitlines()
         ver = raw[0] if raw else "unknown"
     except (subprocess.TimeoutExpired, OSError):
-        ver = "unknown"
+        return ToolStatus(name.upper(), False, path=path, note="Could not execute tool")
 
     return ToolStatus(name=name.upper(), ok=True, version=ver, path=path)
 
@@ -93,26 +93,20 @@ def _check_tool(name: str, version_flag: str = "--version") -> ToolStatus:
 # Aggregate check
 # ──────────────────────────────────────────────────────────────────────────────
 
-def run_check(verbose: bool = True, admixture_bin: str = "admixture") -> bool:
+def run_check(verbose: bool = True, admixture_bin: str = "admixture", require_admixture: bool = True) -> bool:
     """Run all environment checks. Returns True if required tools pass."""
     py_status    = _check_python()
     conda_status = _check_conda()
     plink_status = _check_tool("plink")
-    admix_status = _check_tool(admixture_bin)
-
-    statuses: list[ToolStatus] = [
-        py_status,
-        conda_status,
-        plink_status,
-        admix_status,
-    ]
+    statuses = [py_status, conda_status, plink_status]
+    if require_admixture:
+        statuses.append(_check_tool(admixture_bin))
 
     if verbose:
         _print_table(statuses)
 
-    # Conda is recommended, but if Python, PLINK, and ADMIXTURE are all
-    # available (e.g. mamba, Homebrew, Docker, or custom binary), allow running.
-    all_ok = py_status.ok and plink_status.ok and admix_status.ok
+    # Conda activation is optional in containers and custom installations.
+    all_ok = all(status.ok for status in statuses if status is not conda_status)
 
     if verbose:
         if all_ok:
