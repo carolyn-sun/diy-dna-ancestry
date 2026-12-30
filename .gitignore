@@ -19,6 +19,17 @@ env/
 
 # ── Genomics data ─────────────────────────────────────────────────────────────
 # Large binary / runtime-downloaded files; never committed
+input/
+*.fq.gz
+*.fastq.gz
+*.fastq
+*.fq
+*.bam
+*.bai
+*.cram
+*.crai
+*.sam
+*_VCF_ANNO_FILTER/
 data/
 results/
 

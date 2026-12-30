@@ -1,0 +1,8 @@
+services:
+  dna:
+    platform: linux/amd64
+    build: .
+    volumes:
+      - ./input:/input:ro
+      - ./data:/work/data
+      - ./results:/work/results
