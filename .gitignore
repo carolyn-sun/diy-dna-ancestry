@@ -93,3 +93,6 @@ coverage.xml
 *.bak
 *.tmp
 *.orig
+
+# Local Codex session
+/resume.sh
